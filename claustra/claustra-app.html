@@ -46,6 +46,9 @@ const DEFAULT_NICHES = [
   { id: 3, label: "N3", x: 145, y: 45, w: 40, h: 30, color: "#a0672f" },
 ];
 const NICHE_COLORS = ["#8b5a2b", "#6b4423", "#a0672f", "#7c5a3a", "#96502e", "#5d4037"];
+const DEFAULTS = { W: 200, H: 120, lameW: 3.0, lameP: 8.8, nLames: 25, cadreOn: true, cadreT: 2.0, nicheEp: 3.0, nicheP: 8.8 };
+
+const CARD_CLS = "rounded-xl bg-white p-4 shadow-sm border border-stone-200";
 
 function fmt(n) {
   return Math.round(n * 10) / 10;
@@ -97,22 +100,16 @@ function Claustra3D({ W, H, lameW, lameP, grid, niches, cadreOn, cadreT, nicheEp
     );
   };
 
-  // Lames — découpe géométrique par les empreintes des niches (tolérance pour lames adjacentes)
-  const yMin = cadreOn ? cadreT : 0;
-  const yMax = cadreOn ? H - cadreT : H;
-  const tol = Math.min(0.5, lameW / 4);
-  for (let i = 0; i < grid.nLames; i++) {
-    let rects = [{ x0: grid.xs[i], x1: grid.xs[i] + lameW, y0: yMin, y1: yMax }];
-    for (const n of niches) {
-      rects = rects.flatMap((r) => diffRect(r, { x0: n.x + tol, x1: n.x + n.w - tol, y0: n.y, y1: n.y + n.h }));
-    }
+  // Lames — découpe géométrique par les empreintes des niches
+  const { yMin, yMax } = lameBounds(cadreOn, cadreT, H);
+  lameRects(grid, niches, yMin, yMax, lameW).forEach((rects, i) => {
     rects.forEach((r, j) => {
       const w = r.x1 - r.x0;
       const len = r.y1 - r.y0;
       if (w < 0.3 || len < 0.5) return;
       box(`l-${i}-${j}`, (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2, 0, w, len, lameP, "#c9a06a");
     });
-  }
+  });
 
   // Cadre périphérique — montants pleine hauteur, traverses entre les montants
   if (cadreOn) {
@@ -305,24 +302,34 @@ function diffRect(r, hole) {
   return out;
 }
 
+// Bornes verticales des lames (entre traverses du cadre si cadre périphérique)
+function lameBounds(cadreOn, cadreT, H) {
+  return { yMin: cadreOn ? cadreT : 0, yMax: cadreOn ? H - cadreT : H };
+}
+// Découpe des lames par les empreintes des niches : rectangles restants de chaque lame (partagé 3D / plan coté / débit)
+function lameRects(grid, niches, yMin, yMax, lameW) {
+  const tol = Math.min(0.5, lameW / 4); // tolérance : une lame simplement adjacente à une niche reste entière
+  return grid.xs.map((x) => {
+    let rects = [{ x0: x, x1: x + lameW, y0: yMin, y1: yMax }];
+    for (const n of niches) {
+      rects = rects.flatMap((r) => diffRect(r, { x0: n.x + tol, x1: n.x + n.w - tol, y0: n.y, y1: n.y + n.h }));
+    }
+    return rects;
+  });
+}
+
 // ---------- Plan d'assemblage coté ----------
 function AssemblyView({ W, H, lameW, grid, niches, cadreOn, cadreT, nicheEp }) {
   const PAD = 38;
   const ft = nicheEp; // épaisseur du contour des niches (commune)
-  const yMin = cadreOn ? cadreT : 0;
-  const yMax = cadreOn ? H - cadreT : H;
+  const { yMin, yMax } = lameBounds(cadreOn, cadreT, H);
   const vbW = W + PAD * 2;
   const vbH = H + PAD * 2 + 14;
   const toPx = (x, y) => [x + PAD, H - y + PAD];
   const els = [];
-  const tol = Math.min(0.5, lameW / 4); // tolérance : une lame simplement adjacente à une niche reste entière
 
   // Lames + longueurs annotées
-  for (let i = 0; i < grid.nLames; i++) {
-    let rects = [{ x0: grid.xs[i], x1: grid.xs[i] + lameW, y0: yMin, y1: yMax }];
-    for (const n of niches) {
-      rects = rects.flatMap((r) => diffRect(r, { x0: n.x + tol, x1: n.x + n.w - tol, y0: n.y, y1: n.y + n.h }));
-    }
+  lameRects(grid, niches, yMin, yMax, lameW).forEach((rects, i) => {
     for (const r of rects) {
       const w = r.x1 - r.x0;
       const len = r.y1 - r.y0;
@@ -347,7 +354,7 @@ function AssemblyView({ W, H, lameW, grid, niches, cadreOn, cadreT, nicheEp }) {
         );
       }
     }
-  }
+  });
 
   // Cadre périphérique
   if (cadreOn) {
@@ -458,19 +465,37 @@ const SAVED = (() => {
     return null;
   }
 })();
+// Lecture validée de la config sauvegardée (évite NaN / crash si le JSON est corrompu)
+const numC = (k, mi, ma, d) => {
+  const n = +SAVED?.[k];
+  return Number.isFinite(n) ? Math.min(ma, Math.max(mi, n)) : d;
+};
+const boolC = (k, d) => (SAVED?.[k] !== undefined ? SAVED[k] === true : d);
+const NICHES_C = (() => {
+  if (!Array.isArray(SAVED?.niches)) return DEFAULT_NICHES;
+  return SAVED.niches.map((n, i) => ({
+    id: Number.isFinite(+n?.id) ? Math.floor(+n.id) : i + 1,
+    label: typeof n?.label === "string" && n.label ? n.label : `N${i + 1}`,
+    x: Number.isFinite(+n?.x) ? Math.max(0, +n.x) : 0,
+    y: Number.isFinite(+n?.y) ? Math.max(0, +n.y) : 0,
+    w: Number.isFinite(+n?.w) ? Math.max(1, +n.w) : 10,
+    h: Number.isFinite(+n?.h) ? Math.max(1, +n.h) : 10,
+    color: typeof n?.color === "string" ? n.color : NICHE_COLORS[i % NICHE_COLORS.length],
+  }));
+})();
 
 function App() {
-  const [W, setW] = useState(SAVED?.W ?? 200); // cm
-  const [H, setH] = useState(SAVED?.H ?? 120); // cm
-  const [lameW, setLameW] = useState(SAVED?.lameW ?? 3.0); // cm — épaisseur de la lame vue de face (30 mm)
-  const [lameP, setLameP] = useState(SAVED?.lameP ?? 8.8); // cm — largeur de la lame (88 mm)
-  const [nLames, setNLames] = useState(SAVED?.nLames ?? 25); // nombre de lames choisi
-  const [cadreOn, setCadreOn] = useState(SAVED?.cadreOn ?? true); // cadre périphérique
-  const [cadreT, setCadreT] = useState(SAVED?.cadreT ?? 2.0); // cm — épaisseur du cadre (20 mm)
-  const [nicheEp, setNicheEp] = useState(SAVED?.nicheEp ?? 3.0); // cm — épaisseur des contours de niches (commune)
-  const [nicheP, setNicheP] = useState(SAVED?.nicheP ?? 8.8); // cm — profondeur des niches (commune à toutes)
-  const [niches, setNiches] = useState(SAVED?.niches ?? DEFAULT_NICHES);
-  const [nichesOn, setNichesOn] = useState(SAVED?.nichesOn ?? true); // niches activées ou non
+  const [W, setW] = useState(numC("W", 5, 500, DEFAULTS.W)); // cm
+  const [H, setH] = useState(numC("H", 5, 500, DEFAULTS.H)); // cm
+  const [lameW, setLameW] = useState(numC("lameW", 0.5, 20, DEFAULTS.lameW)); // cm — épaisseur de la lame vue de face (30 mm)
+  const [lameP, setLameP] = useState(numC("lameP", 0.5, 50, DEFAULTS.lameP)); // cm — largeur de la lame (88 mm)
+  const [nLames, setNLames] = useState(numC("nLames", 1, 500, DEFAULTS.nLames)); // nombre de lames choisi
+  const [cadreOn, setCadreOn] = useState(boolC("cadreOn", DEFAULTS.cadreOn)); // cadre périphérique
+  const [cadreT, setCadreT] = useState(numC("cadreT", 0.5, 20, DEFAULTS.cadreT)); // cm — épaisseur du cadre (20 mm)
+  const [nicheEp, setNicheEp] = useState(numC("nicheEp", 0.5, 20, DEFAULTS.nicheEp)); // cm — épaisseur des contours de niches (commune)
+  const [nicheP, setNicheP] = useState(numC("nicheP", 1, 50, DEFAULTS.nicheP)); // cm — profondeur des niches (commune à toutes)
+  const [niches, setNiches] = useState(NICHES_C);
+  const [nichesOn, setNichesOn] = useState(boolC("nichesOn", true)); // niches activées ou non
   const nichesEff = nichesOn ? niches : []; // niches effectivement prises en compte (dessin, débit, calcul)
   const [drag, setDrag] = useState(null);
   const [vuePieces, setVuePieces] = useState(false);
@@ -562,16 +587,10 @@ function App() {
 
   // Segments de lames (calepinage) — les lames tiennent entre les traverses du cadre
   const cutList = useMemo(() => {
-    const yMin = cadreOn ? cadreT : 0;
-    const yMax = cadreOn ? H - cadreT : H;
-    const tol = Math.min(0.5, lameW / 4);
+    const { yMin, yMax } = lameBounds(cadreOn, cadreT, H);
     const pieces = new Map(); // clé : longueur [| épaisseur si refente] → qté
     let nbFull = 0;
-    for (let i = 0; i < grid.nLames; i++) {
-      let rects = [{ x0: grid.xs[i], x1: grid.xs[i] + lameW, y0: yMin, y1: yMax }];
-      for (const n of nichesEff) {
-        rects = rects.flatMap((r) => diffRect(r, { x0: n.x + tol, x1: n.x + n.w - tol, y0: n.y, y1: n.y + n.h }));
-      }
+    lameRects(grid, nichesEff, yMin, yMax, lameW).forEach((rects) => {
       const isFull = rects.length === 1 && rects[0].x1 - rects[0].x0 > lameW - 0.05 && rects[0].y0 === yMin && rects[0].y1 === yMax;
       if (isFull) nbFull++;
       for (const r of rects) {
@@ -582,7 +601,7 @@ function App() {
         const key = isRip ? `${len}|${Math.round(w * 10) / 10}` : `${len}`;
         pieces.set(key, (pieces.get(key) || 0) + 1);
       }
-    }
+    });
     // Cadres des niches (montants + traverses)
     const cadres = [];
     for (const n of nichesEff) {
@@ -777,7 +796,8 @@ function App() {
     setNiches((prev) =>
       prev.map((n) => {
         if (n.id !== id) return n;
-        const nn = { ...n, [field]: Math.max(1, val) };
+        const min = field === "x" || field === "y" ? 0 : 1; // position peut être 0 (bord), dimensions non
+        const nn = { ...n, [field]: Math.max(min, val) };
         if (field === "x" || field === "w") nn.x = snapNicheX(nn.x, nn.w); // alignement horizontal sur les lames
         return nn;
       })
@@ -798,7 +818,6 @@ function App() {
   const removeNiche = (id) => setNiches((prev) => prev.filter((n) => n.id !== id));
 
   // tout réinitialiser à zéro (valeurs par défaut d'origine) + vues par défaut
-  const DEFAULTS = { W: 200, H: 120, lameW: 3.0, lameP: 8.8, nLames: 25, cadreOn: true, cadreT: 2.0, nicheEp: 3.0, nicheP: 8.8 };
   const resetAll = () => {
     setW(DEFAULTS.W); setH(DEFAULTS.H); setLameW(DEFAULTS.lameW); setLameP(DEFAULTS.lameP); setNLames(DEFAULTS.nLames);
     setCadreOn(DEFAULTS.cadreOn); setCadreT(DEFAULTS.cadreT);
@@ -868,7 +887,7 @@ function App() {
         <div className="grid grid-cols-1 xl:grid-cols-[340px_1fr] gap-4">
           {/* ------- Panneau de contrôle ------- */}
           <div className="space-y-4">
-            <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
+            <div className={CARD_CLS}>
               <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-stone-400">Structure</h2>
               <div className="grid grid-cols-2 gap-3">
                 <NumField label="Largeur (mm)" value={W} scale={10} min={20} step={10} onCommit={setW} inputCls={inputCls} labelCls={labelCls} />
@@ -896,7 +915,7 @@ function App() {
             </div>
 
             {/* ------- Carte Niches ------- */}
-            <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
+            <div className={CARD_CLS}>
               <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-stone-400">Niches</h2>
               <div className="grid grid-cols-2 gap-3">
                 <NumField label="Épaisseur des contours (mm)" value={nicheEp} scale={10} min={0.5} step={1} onCommit={setNicheEp} inputCls={inputCls} labelCls={labelCls} />
@@ -927,12 +946,12 @@ function App() {
             </div>
 
             {!nichesOn && (
-              <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
-                <p className="text-xs text-stone-500">Niches désactivées — bouton « 🕳️ Niches » en haut à droite pour les réactiver (les niches enregistrées sont conservées).</p>
+              <div className={CARD_CLS}>
+                <p className="text-xs text-stone-500">Niches désactivées — réactivez-les avec la case « 🕳️ Niches activées » de la carte Niches (les niches enregistrées sont conservées).</p>
               </div>
             )}
             {nichesEff.map((n) => (
-              <div key={n.id} className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
+              <div key={n.id} className={CARD_CLS}>
                 <div className="mb-3 flex items-center gap-2">
                   <span className="inline-block h-3 w-3 rounded-sm" style={{ background: n.color }} />
                   <h3 className="text-sm font-semibold">Niche {n.label}</h3>
@@ -947,8 +966,8 @@ function App() {
                 <div className="grid grid-cols-2 gap-3">
                   <NumField label="Largeur (mm)" value={n.w} scale={10} min={1} step={10} onCommit={(v) => updateNiche(n.id, "w", v)} inputCls={inputCls} labelCls={labelCls} />
                   <NumField label="Hauteur (mm)" value={n.h} scale={10} min={1} step={10} onCommit={(v) => updateNiche(n.id, "h", v)} inputCls={inputCls} labelCls={labelCls} />
-                  <NumField label="X — depuis gauche (mm)" value={n.x} scale={10} min={1} step={10} onCommit={(v) => updateNiche(n.id, "x", v)} inputCls={inputCls} labelCls={labelCls} />
-                  <NumField label="Y — depuis bas (mm)" value={n.y} scale={10} min={1} step={10} onCommit={(v) => updateNiche(n.id, "y", v)} inputCls={inputCls} labelCls={labelCls} />
+                  <NumField label="X — depuis gauche (mm)" value={n.x} scale={10} min={0} step={10} onCommit={(v) => updateNiche(n.id, "x", v)} inputCls={inputCls} labelCls={labelCls} />
+                  <NumField label="Y — depuis bas (mm)" value={n.y} scale={10} min={0} step={10} onCommit={(v) => updateNiche(n.id, "y", v)} inputCls={inputCls} labelCls={labelCls} />
                 </div>
                 <p className="mt-2 text-[11px] text-stone-400">💡 Vous pouvez aussi glisser la niche directement sur le schéma.</p>
               </div>
@@ -968,7 +987,7 @@ function App() {
               </div>
             )}
 
-            <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
+            <div className={CARD_CLS}>
               <h3 className="mb-2 text-sm font-semibold text-stone-500">Schéma 2D</h3>
               <svg
                 ref={svgRef}
@@ -1045,7 +1064,7 @@ function App() {
             </div>
 
             {vuePlan && (
-              <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
+              <div className={CARD_CLS}>
                 <h3 className="mb-3 text-sm font-semibold">📐 Plan d'assemblage coté — longueurs de chaque pièce</h3>
                 <AssemblyView W={W} H={H} lameW={lameW} grid={grid} niches={nichesEff} cadreOn={cadreOn} cadreT={cadreT} nicheEp={nicheEp} />
                 <p className="mt-2 text-center text-xs text-stone-400">
@@ -1055,7 +1074,7 @@ function App() {
             )}
 
             {vuePieces && (
-              <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
+              <div className={CARD_CLS}>
                 <h3 className="mb-3 text-sm font-semibold">🔧 Vue d'assemblage des pièces — longueurs à couper</h3>
                 <PiecesView cutList={cutList} lameW={lameW} lameP={lameP} cadreT={cadreT} nicheEp={nicheEp} />
                 <p className="mt-2 text-center text-xs text-stone-400">
@@ -1065,13 +1084,13 @@ function App() {
             )}
 
             {/* Fiche de débit unifiée */}
-            <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200 overflow-x-auto">
+            <div className={`${CARD_CLS} overflow-x-auto`}>
               <h3 className="mb-2 text-sm font-semibold">📏 Fiche de débit — toutes les pièces (lames, cadres de niches{cadreOn ? ", cadre périphérique" : ""})</h3>
               <CutListTable rows={cutList.rows} />
             </div>
 
             {/* Perçage des traverses */}
-            <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200 overflow-x-auto">
+            <div className={`${CARD_CLS} overflow-x-auto`}>
               <h3 className="mb-1 text-sm font-semibold">🔩 Perçage des traverses — intervalles de perçage selon les lames (mm)</h3>
               <p className="mb-3 text-[11px] text-stone-400">
                 Chaque lame est vissée à travers la traverse : un perçage au centre de chaque lame, avec la cote absolue (mm) depuis le bord gauche de la traverse.
