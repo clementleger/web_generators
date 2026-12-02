@@ -591,8 +591,9 @@ function App() {
     }
     // Cadre périphérique
     if (cadreOn) {
-      cadres.push({ label: "Traverse cadre (haut/bas)", len: W, qty: 2, section: cadreT });
-      cadres.push({ label: "Montant cadre (gauche/droite)", len: H - 2 * cadreT, qty: 2, section: cadreT });
+      // assemblage comme sur le plan coté : montants pleine hauteur sur les côtés, traverses entre les montants
+      cadres.push({ label: "Traverse cadre (haut/bas)", len: W - 2 * cadreT, qty: 2, section: cadreT });
+      cadres.push({ label: "Montant cadre (gauche/droite)", len: H, qty: 2, section: cadreT });
     }
     // Volume de bois (m³) — lames + cadres
     let vol = 0;
@@ -989,10 +990,11 @@ function App() {
                 {/* cadre périphérique */}
                 {cadreOn && (
                   <g>
-                    <rect x={PAD} y={PAD} width={W} height={cadreT} fill="#c49a6c" stroke="#8b6a44" strokeWidth={0.3} />
-                    <rect x={PAD} y={PAD + H - cadreT} width={W} height={cadreT} fill="#c49a6c" stroke="#8b6a44" strokeWidth={0.3} />
-                    <rect x={PAD} y={PAD + cadreT} width={cadreT} height={H - 2 * cadreT} fill="#c49a6c" stroke="#8b6a44" strokeWidth={0.3} />
-                    <rect x={PAD + W - cadreT} y={PAD + cadreT} width={cadreT} height={H - 2 * cadreT} fill="#c49a6c" stroke="#8b6a44" strokeWidth={0.3} />
+                    {/* montants pleine hauteur sur les côtés, traverses entre les montants (comme le plan coté) */}
+                    <rect x={PAD + cadreT} y={PAD} width={W - 2 * cadreT} height={cadreT} fill="#c49a6c" stroke="#8b6a44" strokeWidth={0.3} />
+                    <rect x={PAD + cadreT} y={PAD + H - cadreT} width={W - 2 * cadreT} height={cadreT} fill="#c49a6c" stroke="#8b6a44" strokeWidth={0.3} />
+                    <rect x={PAD} y={PAD} width={cadreT} height={H} fill="#c49a6c" stroke="#8b6a44" strokeWidth={0.3} />
+                    <rect x={PAD + W - cadreT} y={PAD} width={cadreT} height={H} fill="#c49a6c" stroke="#8b6a44" strokeWidth={0.3} />
                   </g>
                 )}
 
