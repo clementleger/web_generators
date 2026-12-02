@@ -378,15 +378,53 @@ const USAGE_CLASSES = {
 };
 const GAMMA_M = 1.3;  // coefficient partiel bois massif (EN 1995-1-1)
 const KC90 = 1.5;     // coefficient de portance, compression perpendiculaire au fil
-const PSI2 = 0.3;     // coefficient quasi-permanent, catégorie habitation
-const DEF_LIM = 300;  // flèche limite L/300 sous combinaison quasi-permanente
 
 function pct(x) {
   return `${Math.round(x * 100)} %`;
 }
+const CARD_CLS = "rounded-xl bg-white p-4 shadow-sm border border-stone-200";
+
 function clamp(v, mi, ma, d) {
   const n = +v;
   return Number.isFinite(n) ? Math.min(ma, Math.max(mi, n)) : d;
+}
+
+// Champ numérique avec saisie libre (brouillon) et clamp au commit — remplace les input type=number répétés
+function NumInput({ label, value, min = 0, max = Infinity, step = 1, int = false, onCommit, inputCls, labelCls }) {
+  const [draft, setDraft] = useState(null);
+  const shown = draft !== null ? draft : String(value);
+  return (
+    <div>
+      <label className={labelCls}>{label}</label>
+      <input
+        type="number"
+        step={step}
+        className={inputCls}
+        value={shown}
+        onChange={(e) => {
+          const v = e.target.value;
+          setDraft(v);
+          if (v !== "" && Number.isFinite(+v)) {
+            let val = +v;
+            if (int) val = Math.floor(val);
+            onCommit(clamp(val, min, max, value));
+          }
+        }}
+        onBlur={() => setDraft(null)}
+      />
+    </div>
+  );
+}
+
+// Segments de solive d'une travée (dL/dR = entaille en bout sur tasseau) — partagé vue 3D / coupe
+function joistSegments(sp, hs, bt) {
+  const l0 = sp.dL > 0 ? sp.dL : 0;
+  const r0 = sp.dR > 0 ? sp.dR : 0;
+  const parts = [];
+  if (l0 > 0) parts.push({ a: sp.a, b: sp.a + bt, d: l0 });
+  parts.push({ a: sp.a + (l0 > 0 ? bt : 0), b: sp.b - (r0 > 0 ? bt : 0), d: 0 });
+  if (r0 > 0) parts.push({ a: sp.b - bt, b: sp.b, d: r0 });
+  return parts.filter((pt) => pt.b - pt.a >= 1e-6);
 }
 
 // ---------- Modèle de calcul (simplifié EN 1995) ----------
@@ -411,9 +449,11 @@ function computeModel(p) {
   const tasseaux = !!p.tasseaux;
   const bt = clamp(p.tasseau?.b, 10, 200, 40) / 1000; // largeur du tasseau = largeur d'appui sous la solive (m)
   const ht = clamp(p.tasseau?.h, 10, 200, 40) / 1000; // hauteur du tasseau (m)
+  const nP = clamp(Math.floor(p.nPoutres), 0, 6, 0);
   // entaille en bout de solive pour affleurer si tasseau + solive > hauteur de l'appui
   const dMur = tasseaux ? Math.max(0, ht + hs - hm) : 0; // entaille sur muralière
-  const hsEff = tasseaux ? hs - dMur : hs; // section d'about réduite si entaille (cisaillement à l'appui)
+  const dPou = tasseaux && nP > 0 ? Math.max(0, ht + hs - hp) : 0; // entaille sur poutre
+  const hsEff = tasseaux ? hs - Math.max(dMur, dPou) : hs; // section d'about réduite si entaille (cisaillement à l'appui)
 
   // dimensions du panneau OSB (sert à l'ajustement de l'entraxe et au débit du platelage)
   const osbL = clamp(p.osb?.l, 500, 4000, 2500) / 1000;
@@ -421,14 +461,14 @@ function computeModel(p) {
 
   const nDem = clamp(Math.floor(p.nSolives), 2, 200, 13); // nombre de solives visé
   // ajustement automatique de l'entraxe : diviseur de la longueur de dalle OSB (eAct = osbL / k)
-  // pour que les abouts de panneaux (selon L) tombent sur les solives
+  // pour que les abouts de panneaux (selon L) suivent la grille OSB ; l'alignement exact sur une
+  // solive n'est acquis que si bs/2 est un multiple de eAct (sinon, à ajuster sur chantier)
   const eRaw = nDem > 1 ? (L - bs) / (nDem - 1) : L;
   const k = Math.max(1, Math.round(osbL / eRaw));
   let eAct = osbL / k;
   if (L - bs < eAct) eAct = L - bs; // cas dégénéré : plancher plus étroit qu'une dalle
   let nSolives = Math.max(2, Math.floor((L - bs) / eAct) + 1); // nombre réel de solives, ajusté
   const eSnapped = Math.abs(eAct - eRaw) > 0.001;
-  const nP = clamp(Math.floor(p.nPoutres), 0, 6, 0);
   const bay = l / (nP + 1); // portée d'une solive entre appuis
   const xs = [];
   for (let i = 0; i < nSolives; i++) xs.push(bs / 2 + i * eAct); // solives de rive à plat sur les appuis (bord au mur)
@@ -448,7 +488,6 @@ function computeModel(p) {
   nSolives = xs.length;
   const pz = [];
   for (let k = 1; k <= nP; k++) pz.push(k * bay);
-  const dPou = tasseaux && nP > 0 ? Math.max(0, ht + hs - hp) : 0; // entaille sur poutre
 
   // platelage OSB : panneaux rainures-languettes, grand côté selon L (perpendiculaire aux solives), rangées selon l
   const osbCols = Math.max(1, Math.ceil(L / osbL)); // panneaux par rangée, selon L
@@ -536,7 +575,7 @@ function computeModel(p) {
     M: (qdSol * bay * bay) / 8,
     V: (qdSol * bay) / 2,
     sig: ((qdSol * bay * bay) / 8) / sol.W / 1000, // MPa
-    tau: (3 * (qdSol * bay / 2)) / (2 * bs * hs) / 1000, // MPa
+    tau: (3 * (qdSol * bay / 2)) / (2 * bs * hsEff) / 1000, // MPa (section réduite si entaille)
     tauxFlex: qdSol / sol.qBend,
     tauxCis: qdSol / sol.qShear,
     fleche: (5 * (gSolive + psi2 * Qadm * eAct) * bay ** 4) / (384 * E * sol.I) * 1000, // mm
@@ -584,11 +623,12 @@ function computeModel(p) {
   for (const pc of pieces) vol += pc.len * pc.b * pc.h * pc.qty;
 
   return {
-    wood, kmod, usage: p.usage, qk: ucls.qk, psi2, defLim, L, l, eAct, eRaw, eSnapped, extraRive, nSolives, xs, nP, bay, pz, spans,
-    bs, hs, bp, hp, bm, hm, aS, aP,
+    wood, kmod, qk: ucls.qk, psi2, defLim, L, l, eAct, eSnapped, extraRive, nSolives, xs, nP, bay, pz, spans,
+    segs: spans.map((sp) => joistSegments(sp, hs, bt)),
+    bs, hs, bp, hp, bm, hm, aS, aP, hsEff,
     gAuto, gSurf, fmd, fvd, fc90d, E,
     sol, pou, Qsolive, Qpoutre, Qappui, Qadm, gov, rows,
-    pieces, vol, volPertes: vol * 1.25, beffAppui, osb,
+    pieces, vol, volPertes: vol * 1.25, osb,
     cleat: {
       on: tasseaux, bt, ht, dMur, dPou,
       topMur: hm - hs + dMur, // dessus du tasseau le long des muralières
@@ -632,16 +672,8 @@ function Solivage3D({ m, showDeck }) {
   }
   // solives en travées entre les faces intérieures des appuis (jamais à travers), entaillées en bout sur les tasseaux si besoin
   m.xs.forEach((x, i) => {
-    for (const sp of m.spans) {
-      const l0 = sp.dL > 0 ? sp.dL : 0;
-      const r0 = sp.dR > 0 ? sp.dR : 0;
-      const bt = m.cleat.bt;
-      const parts = [];
-      if (l0 > 0) parts.push({ a: sp.a, b: sp.a + bt, d: l0 });
-      parts.push({ a: sp.a + (l0 > 0 ? bt : 0), b: sp.b - (r0 > 0 ? bt : 0), d: 0 });
-      if (r0 > 0) parts.push({ a: sp.b - bt, b: sp.b, d: r0 });
+    for (const parts of m.segs) {
       for (const pt of parts) {
-        if (pt.b - pt.a < 1e-6) continue;
         const hSeg = m.hs - pt.d;
         box(`s${i}-${pt.a.toFixed(3)}`, x - L / 2, m.joistY0 + pt.d + hSeg / 2, (pt.a + pt.b) / 2 - l / 2, m.bs, hSeg, pt.b - pt.a, "#c9a06a");
       }
@@ -758,19 +790,12 @@ function CoupeView({ m, appuiSolive }) {
   const Y = (y) => PAD + maxH * SY - y * SY;
   const els = [];
   // solive en travées entre les faces intérieures des appuis, entaillée en bout sur le tasseau si besoin
-  for (const sp of m.spans) {
-    const draw = (a, b, d) => {
-      if (b - a < 1e-6) return;
-      const hSeg = m.hs - d;
-      els.push(<rect key={`seg-${a}-${b}`} x={X(a)} y={Y(m.joistY0 + d + hSeg)} width={b - a} height={hSeg * SY} fill="#e3c99a" stroke="#b98d54" strokeWidth={0.01} />);
-    };
-    const l0 = sp.dL > 0 ? sp.dL : 0;
-    const r0 = sp.dR > 0 ? sp.dR : 0;
-    const bt = m.cleat.bt;
-    if (l0 > 0) draw(sp.a, sp.a + bt, l0);
-    draw(sp.a + (l0 > 0 ? bt : 0), sp.b - (r0 > 0 ? bt : 0), 0);
-    if (r0 > 0) draw(sp.b - bt, sp.b, r0);
-  }
+  const draw = (a, b, d) => {
+    if (b - a < 1e-6) return;
+    const hSeg = m.hs - d;
+    els.push(<rect key={`seg-${a}-${b}`} x={X(a)} y={Y(m.joistY0 + d + hSeg)} width={b - a} height={hSeg * SY} fill="#e3c99a" stroke="#b98d54" strokeWidth={0.01} />);
+  };
+  for (const parts of m.segs) for (const pt of parts) draw(pt.a, pt.b, pt.d);
   // panneau de plancher
   els.push(<rect key="osb" x={X(0)} y={Y(topS + deck)} width={l} height={deck * SY} fill="#d6b98a" stroke="#b98d54" strokeWidth={0.006} />);
   // muralières
@@ -820,12 +845,13 @@ function CoupeView({ m, appuiSolive }) {
       </text>
     );
   }
-  // cotes en dessous : appui, portée, l
+  // cotes en dessous : appui (tasseau en mode tasseaux), portée, l
+  const aAppui = m.cleat.on ? m.cleat.bt : m.aS; // appui réel sous la solive
   const yA = Y(0) + 0.14;
-  els.push(<line key="dA" x1={X(0)} y1={yA} x2={X(m.aS)} y2={yA} stroke="#78716c" strokeWidth={0.01} />);
+  els.push(<line key="dA" x1={X(0)} y1={yA} x2={X(aAppui)} y2={yA} stroke="#78716c" strokeWidth={0.01} />);
   els.push(
-    <text key="dAt" x={X(m.aS / 2)} y={yA + 0.09} fontSize={0.09} textAnchor="middle" fill="#78716c">
-      {t("coupe.bearing", { a: appuiSolive })}
+    <text key="dAt" x={X(aAppui / 2)} y={yA + 0.09} fontSize={0.09} textAnchor="middle" fill="#78716c">
+      {t("coupe.bearing", { a: m.cleat.on ? f(m.cleat.bt * 100, 1) : appuiSolive })}
     </text>
   );
   const yP = Y(0) + 0.36;
@@ -887,34 +913,42 @@ const SAVED_LANG = (() => {
     return "fr";
   }
 })();
-const cfg = (k, d) => (SAVED && SAVED[k] !== undefined ? SAVED[k] : d);
+// Lecture validée de la config sauvegardée (évite NaN/null qui casseraient le modèle)
+const num = (k, mi, ma, d) => clamp(SAVED?.[k], mi, ma, d);
+const pick = (k, d, valid) => (SAVED?.[k] !== undefined && valid.includes(SAVED[k]) ? SAVED[k] : d);
+const bool = (k, d) => (SAVED?.[k] !== undefined ? SAVED[k] === true : d);
+const sec = (k, d, bb, hh) => {
+  const s = SAVED?.[k];
+  if (!s || typeof s !== "object") return d;
+  return { b: clamp(s.b, bb[0], bb[1], d.b), h: clamp(s.h, hh[0], hh[1], d.h) };
+};
 // rétrocompatibilité : ancienne config enregistrée avec un entraxe -> conversion en nombre de solives
 const SAVED_NSOLIVES = (() => {
   if (SAVED?.nSolives !== undefined) return clamp(Math.floor(SAVED.nSolives), 2, 200, DEFAULTS.nSolives);
-  if (SAVED?.entraxe) return clamp(Math.round(cfg("L", DEFAULTS.L) / (clamp(SAVED.entraxe, 10, 120, 40) / 100)) + 1, 2, 200, DEFAULTS.nSolives);
+  if (SAVED?.entraxe) return clamp(Math.round(num("L", 1, 30, DEFAULTS.L) / (clamp(SAVED.entraxe, 10, 120, 40) / 100)) + 1, 2, 200, DEFAULTS.nSolives);
   return DEFAULTS.nSolives;
 })();
 
 function App() {
-  const [lang, setLang] = useState(cfg("lang", SAVED_LANG));
-  const [L, setL] = useState(cfg("L", DEFAULTS.L)); // m — longueur, direction des poutres
-  const [l, setl] = useState(cfg("l", DEFAULTS.l)); // m — largeur, portée entre muralières
+  const [lang, setLang] = useState(pick("lang", SAVED_LANG, LANGS.map((x) => x.code)));
+  const [L, setL] = useState(num("L", 1, 30, DEFAULTS.L)); // m — longueur, direction des poutres
+  const [l, setl] = useState(num("l", 1, 30, DEFAULTS.l)); // m — largeur, portée entre muralières
   const [nSolives, setNSolives] = useState(SAVED_NSOLIVES); // nombre de solives, de rive à plat sur les appuis
-  const [solive, setSolive] = useState(cfg("solive", DEFAULTS.solive)); // mm
-  const [nPoutres, setNPoutres] = useState(cfg("nPoutres", DEFAULTS.nPoutres));
-  const [poutre, setPoutre] = useState(cfg("poutre", DEFAULTS.poutre)); // mm
-  const [muraliere, setMuraliere] = useState(cfg("muraliere", DEFAULTS.muraliere)); // mm
-  const [appuiSolive, setAppuiSolive] = useState(cfg("appuiSolive", DEFAULTS.appuiSolive)); // cm
-  const [appuiPoutre, setAppuiPoutre] = useState(cfg("appuiPoutre", DEFAULTS.appuiPoutre)); // cm
-  const [tasseaux, setTasseaux] = useState(cfg("tasseaux", DEFAULTS.tasseaux)); // solives sur tasseaux vissés
-  const [tasseau, setTasseau] = useState(cfg("tasseau", DEFAULTS.tasseau)); // mm
-  const [osb, setOsb] = useState(cfg("osb", DEFAULTS.osb)); // panneau OSB rainures-languettes, mm
-  const [osbMarge, setOsbMarge] = useState(cfg("osbMarge", DEFAULTS.osbMarge)); // marge de perte OSB, %
-  const [usage, setUsage] = useState(cfg("usage", DEFAULTS.usage)); // catégorie d'usage EN 1991-1-1
-  const [classe, setClasse] = useState(cfg("classe", DEFAULTS.classe));
-  const [service, setService] = useState(cfg("service", DEFAULTS.service));
-  const [G, setG] = useState(cfg("G", DEFAULTS.G)); // kN/m² permanent hors structure
-  const [showDeck, setShowDeck] = useState(cfg("showDeck", DEFAULTS.showDeck));
+  const [solive, setSolive] = useState(sec("solive", DEFAULTS.solive, [20, 400], [40, 600])); // mm
+  const [nPoutres, setNPoutres] = useState(num("nPoutres", 0, 6, DEFAULTS.nPoutres));
+  const [poutre, setPoutre] = useState(sec("poutre", DEFAULTS.poutre, [20, 400], [40, 600])); // mm
+  const [muraliere, setMuraliere] = useState(sec("muraliere", DEFAULTS.muraliere, [20, 400], [40, 600])); // mm
+  const [appuiSolive, setAppuiSolive] = useState(num("appuiSolive", 1, 30, DEFAULTS.appuiSolive)); // cm
+  const [appuiPoutre, setAppuiPoutre] = useState(num("appuiPoutre", 1, 40, DEFAULTS.appuiPoutre)); // cm
+  const [tasseaux, setTasseaux] = useState(bool("tasseaux", DEFAULTS.tasseaux)); // solives sur tasseaux vissés
+  const [tasseau, setTasseau] = useState(sec("tasseau", DEFAULTS.tasseau, [10, 200], [10, 200])); // mm
+  const [osb, setOsb] = useState(sec("osb", DEFAULTS.osb, [500, 4000], [200, 1500])); // panneau OSB rainures-languettes, mm
+  const [osbMarge, setOsbMarge] = useState(num("osbMarge", 0, 50, DEFAULTS.osbMarge)); // marge de perte OSB, %
+  const [usage, setUsage] = useState(pick("usage", DEFAULTS.usage, Object.keys(USAGE_CLASSES))); // catégorie d'usage EN 1991-1-1
+  const [classe, setClasse] = useState(pick("classe", DEFAULTS.classe, Object.keys(WOOD_CLASSES)));
+  const [service, setService] = useState(pick("service", DEFAULTS.service, [1, 2, 3]));
+  const [G, setG] = useState(num("G", 0, 5, DEFAULTS.G)); // kN/m² permanent hors structure
+  const [showDeck, setShowDeck] = useState(bool("showDeck", DEFAULTS.showDeck));
   const [vueCoupe, setVueCoupe] = useState(true);
   const fileRef = useRef(null);
 
@@ -939,7 +973,7 @@ function App() {
   const issues = useMemo(() => {
     const out = [];
     if (m.bay > 5) out.push(t("warn.bayTooLong", { bay: f(m.bay, 2) }));
-    if (m.aS * 100 < 4) out.push(t("warn.bearingTooSmall", { a: f(m.aS * 100) }));
+    if (!m.cleat.on && m.aS * 100 < 4) out.push(t("warn.bearingTooSmall", { a: f(m.aS * 100) })); // en mode tasseaux, l'appui est assuré par le tasseau
     if (m.bm < m.bs) out.push(t("warn.plateNarrow", { bm: f(m.bm * 1000, 0), bs: f(m.bs * 1000, 0) }));
     if (m.nP > 0 && L > 8) out.push(t("warn.beamSpan", { L: f(L, 2) }));
     if (m.eAct > 0.8) out.push(t("warn.spacingHigh", { e: f(m.eAct * 100) }));
@@ -1051,16 +1085,10 @@ function App() {
   const inputCls =
     "w-full rounded-md border border-stone-300 bg-white px-2 py-1.5 text-sm text-stone-800 focus:border-amber-600 focus:outline-none focus:ring-2 focus:ring-amber-600/20";
   const labelCls = "block text-xs font-medium text-stone-500 mb-1";
-  const secInputs = (sec, setSec, bKey, hKey) => (
+  const secInputs = (sec, setSec, bKey, hKey, bb = [20, 400], hh = [40, 600]) => (
     <div className="grid grid-cols-2 gap-3">
-      <div>
-        <label className={labelCls}>{t(bKey)} (mm)</label>
-        <input type="number" className={inputCls} value={sec.b} onChange={(e) => setSec({ ...sec, b: clamp(e.target.value, 20, 400, sec.b) })} />
-      </div>
-      <div>
-        <label className={labelCls}>{t(hKey)} (mm)</label>
-        <input type="number" className={inputCls} value={sec.h} onChange={(e) => setSec({ ...sec, h: clamp(e.target.value, 40, 600, sec.h) })} />
-      </div>
+      <NumInput label={`${t(bKey)} (mm)`} value={sec.b} min={bb[0]} max={bb[1]} step={1} onCommit={(v) => setSec({ ...sec, b: v })} inputCls={inputCls} labelCls={labelCls} />
+      <NumInput label={`${t(hKey)} (mm)`} value={sec.h} min={hh[0]} max={hh[1]} step={1} onCommit={(v) => setSec({ ...sec, h: v })} inputCls={inputCls} labelCls={labelCls} />
     </div>
   );
 
@@ -1111,27 +1139,18 @@ function App() {
         <div className="grid grid-cols-1 xl:grid-cols-[340px_1fr] gap-4">
           {/* ------- Panneau de contrôle ------- */}
           <div className="space-y-4">
-            <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
+            <div className={CARD_CLS}>
               <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-stone-400">{t("panel.dims")}</h2>
               <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className={labelCls}>{t("panel.dims.L")}</label>
-                  <input type="number" step="0.05" className={inputCls} value={L} onChange={(e) => setL(clamp(e.target.value, 1, 30, L))} />
-                </div>
-                <div>
-                  <label className={labelCls}>{t("panel.dims.l")}</label>
-                  <input type="number" step="0.05" className={inputCls} value={l} onChange={(e) => setl(clamp(e.target.value, 1, 30, l))} />
-                </div>
+                <NumInput label={t("panel.dims.L")} value={L} min={1} max={30} step={0.05} onCommit={setL} inputCls={inputCls} labelCls={labelCls} />
+                <NumInput label={t("panel.dims.l")} value={l} min={1} max={30} step={0.05} onCommit={setl} inputCls={inputCls} labelCls={labelCls} />
               </div>
             </div>
 
-            <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
+            <div className={CARD_CLS}>
               <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-stone-400">{t("panel.joists")}</h2>
               <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className={labelCls}>{t("panel.joists.count")}</label>
-                  <input type="number" step="1" min="2" className={inputCls} value={nSolives} onChange={(e) => setNSolives(clamp(Math.floor(+e.target.value), 2, 200, nSolives))} />
-                </div>
+                <NumInput label={t("panel.joists.count")} value={nSolives} min={2} max={200} step={1} int onCommit={setNSolives} inputCls={inputCls} labelCls={labelCls} />
                 <div className="flex items-end">
                   <p className="text-xs text-stone-500 mb-1">
                     {t("panel.joists.spacingInfo", { n: m.nSolives, e: f(m.eAct * 100) })}
@@ -1144,13 +1163,10 @@ function App() {
               <p className="mt-2 text-xs text-stone-500">{t("panel.joists.span", { bay: f(m.bay, 2) })}</p>
             </div>
 
-            <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
+            <div className={CARD_CLS}>
               <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-stone-400">{t("panel.beams")}</h2>
               <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className={labelCls}>{t("panel.beams.count")}</label>
-                  <input type="number" step="1" className={inputCls} value={nPoutres} onChange={(e) => setNPoutres(clamp(Math.floor(+e.target.value), 0, 6, nPoutres))} />
-                </div>
+                <NumInput label={t("panel.beams.count")} value={nPoutres} min={0} max={6} step={1} int onCommit={setNPoutres} inputCls={inputCls} labelCls={labelCls} />
                 <div className="flex items-end">
                   <p className="text-xs text-stone-500 mb-1">{t("panel.beams.info", { L: f(L, 2), bay: f(m.bay, 2) })}</p>
                 </div>
@@ -1158,25 +1174,19 @@ function App() {
               <div className="mt-3">{secInputs(poutre, setPoutre, "panel.beams.b", "panel.beams.h")}</div>
             </div>
 
-            <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
+            <div className={CARD_CLS}>
               <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-stone-400">{t("panel.walls")}</h2>
               <div className="mb-3">{secInputs(muraliere, setMuraliere, "panel.walls.b", "panel.walls.h")}</div>
               {!tasseaux && (
                 <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className={labelCls}>{t("panel.walls.bearingJoist")}</label>
-                    <input type="number" step="0.5" className={inputCls} value={appuiSolive} onChange={(e) => setAppuiSolive(clamp(e.target.value, 1, 30, appuiSolive))} />
-                  </div>
-                  <div>
-                    <label className={labelCls}>{t("panel.walls.bearingBeam")}</label>
-                    <input type="number" step="0.5" className={inputCls} value={appuiPoutre} onChange={(e) => setAppuiPoutre(clamp(e.target.value, 1, 40, appuiPoutre))} />
-                  </div>
+                  <NumInput label={t("panel.walls.bearingJoist")} value={appuiSolive} min={1} max={30} step={0.5} onCommit={setAppuiSolive} inputCls={inputCls} labelCls={labelCls} />
+                  <NumInput label={t("panel.walls.bearingBeam")} value={appuiPoutre} min={1} max={40} step={0.5} onCommit={setAppuiPoutre} inputCls={inputCls} labelCls={labelCls} />
                 </div>
               )}
               {tasseaux && <p className="text-[11px] text-stone-400">{t("panel.walls.bearingCleat")}</p>}
             </div>
 
-            <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
+            <div className={CARD_CLS}>
               <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-stone-400">{t("panel.cleats")}</h2>
               <label className="flex items-center gap-2 text-sm text-stone-600">
                 <input type="checkbox" checked={tasseaux} onChange={(e) => setTasseaux(e.target.checked)} className="h-4 w-4 accent-amber-600" />
@@ -1184,7 +1194,7 @@ function App() {
               </label>
               {tasseaux && (
                 <div className="mt-3 space-y-2">
-                  {secInputs(tasseau, setTasseau, "panel.cleats.b", "panel.cleats.h")}
+                  {secInputs(tasseau, setTasseau, "panel.cleats.b", "panel.cleats.h", [10, 200], [10, 200])}
                   <p className="text-xs text-stone-500">{t("panel.cleats.info", { gain: f(m.cleat.gain * 1000, 0) })}</p>
                   <p className="text-xs text-stone-500">
                     {m.cleat.dMur > 0 || m.cleat.dPou > 0
@@ -1195,7 +1205,7 @@ function App() {
               )}
             </div>
 
-            <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
+            <div className={CARD_CLS}>
               <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-stone-400">{t("panel.material")}</h2>
               <div className="space-y-3">
                 <div>
@@ -1226,8 +1236,7 @@ function App() {
                   <p className="mt-1 text-[11px] text-stone-400">{t("usage.info", { psi2: m.psi2, defl: m.defLim })}</p>
                 </div>
                 <div>
-                  <label className={labelCls}>{t("panel.material.G")}</label>
-                  <input type="number" step="0.05" className={inputCls} value={G} onChange={(e) => setG(clamp(e.target.value, 0, 5, G))} />
+                  <NumInput label={t("panel.material.G")} value={G} min={0} max={5} step={0.05} onCommit={setG} inputCls={inputCls} labelCls={labelCls} />
                   <p className="mt-1 text-[11px] text-stone-400">{t("panel.material.Ghint", { g: f(m.gAuto, 2) })}</p>
                 </div>
                 <p className="text-[11px] text-stone-500">
@@ -1292,7 +1301,7 @@ function App() {
             </div>
 
             {/* Tableau de vérification */}
-            <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200 overflow-x-auto">
+            <div className={`${CARD_CLS} overflow-x-auto`}>
               <h3 className="mb-2 text-sm font-semibold text-stone-500">{t("table.title")}</h3>
               <table className="w-full text-xs whitespace-nowrap">
                 <thead>
@@ -1342,7 +1351,7 @@ function App() {
             </div>
 
             {/* Plan 2D */}
-            <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
+            <div className={CARD_CLS}>
               <h3 className="mb-2 text-sm font-semibold text-stone-500">{t("plan.title")}</h3>
               <PlanView m={m} />
               <p className="mt-2 text-center text-xs text-stone-400">
@@ -1354,7 +1363,7 @@ function App() {
 
             {/* Coupe */}
             {vueCoupe && (
-              <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
+              <div className={CARD_CLS}>
                 <h3 className="mb-2 text-sm font-semibold text-stone-500">{t("coupe.title")}</h3>
                 <CoupeView m={m} appuiSolive={appuiSolive} />
               </div>
@@ -1368,7 +1377,7 @@ function App() {
 
             {/* Débit */}
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-              <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
+              <div className={CARD_CLS}>
                 <h3 className="mb-2 text-sm font-semibold">{t("debit.title")}</h3>
                 <ul className="text-xs space-y-1">
                   {m.pieces.map((pc, i) => (
@@ -1396,21 +1405,12 @@ function App() {
                 </div>
               </div>
 
-              <div className="rounded-xl bg-white p-4 shadow-sm border border-stone-200">
+              <div className={CARD_CLS}>
                 <h3 className="mb-2 text-sm font-semibold">{t("osb.title")}</h3>
                 <div className="mb-2 grid grid-cols-3 gap-3">
-                  <div>
-                    <label className={labelCls}>{t("osb.l")}</label>
-                    <input type="number" step="5" className={inputCls} value={osb.l} onChange={(e) => setOsb({ ...osb, l: clamp(e.target.value, 500, 4000, osb.l) })} />
-                  </div>
-                  <div>
-                    <label className={labelCls}>{t("osb.w")}</label>
-                    <input type="number" step="5" className={inputCls} value={osb.w} onChange={(e) => setOsb({ ...osb, w: clamp(e.target.value, 200, 1500, osb.w) })} />
-                  </div>
-                  <div>
-                    <label className={labelCls}>{t("osb.marge")}</label>
-                    <input type="number" step="1" min="0" max="50" className={inputCls} value={osbMarge} onChange={(e) => setOsbMarge(clamp(e.target.value, 0, 50, osbMarge))} />
-                  </div>
+                  <NumInput label={t("osb.l")} value={osb.l} min={500} max={4000} step={5} onCommit={(v) => setOsb({ ...osb, l: v })} inputCls={inputCls} labelCls={labelCls} />
+                  <NumInput label={t("osb.w")} value={osb.w} min={200} max={1500} step={5} onCommit={(v) => setOsb({ ...osb, w: v })} inputCls={inputCls} labelCls={labelCls} />
+                  <NumInput label={t("osb.marge")} value={osbMarge} min={0} max={50} step={1} onCommit={setOsbMarge} inputCls={inputCls} labelCls={labelCls} />
                 </div>
                 <p className="text-sm font-bold text-stone-800">
                   {t("osb.count", { n: m.osb.count, pl: f(m.osb.l * 1000, 0), pw: f(m.osb.w * 1000, 0) })}
